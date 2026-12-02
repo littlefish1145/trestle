@@ -42,7 +42,7 @@ func AssessTargetsWithReport(ctx context.Context, path string) (config.Config, m
 	if err != nil {
 		return cfg, nil, report, err
 	}
-	statuses, selected, selectionErr := policy.AssessWithToolchainAt(ctx, cfg, root)
+	statuses, selected, selectionErr, _ := policy.AssessWithToolchainAt(ctx, cfg, root)
 	report.Toolchain = selected
 	if selectionErr != nil {
 		report.ToolchainError = selectionErr.Error()
