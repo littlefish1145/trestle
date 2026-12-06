@@ -78,6 +78,7 @@ type Probe struct {
 	toolchainChecked bool
 	toolchainResult  toolchain.Toolchain
 	toolchainError   error
+	reusableRequest  *toolchain.Request
 }
 
 // NewProbe returns a probe for cfg rooted at the current directory.
@@ -453,6 +454,14 @@ func (p *Probe) checkModuleScanner() error {
 	return nil
 }
 
+type readinessToolchainTimeoutKey struct{}
+
+// WithReadinessToolchainTimeout sets the budget for readiness toolchain probes.
+// The surrounding operation keeps its original deadline.
+func WithReadinessToolchainTimeout(ctx context.Context, timeout time.Duration) context.Context {
+	return context.WithValue(ctx, readinessToolchainTimeoutKey{}, timeout)
+}
+
 func (p *Probe) resolveToolchain() (toolchain.Toolchain, error) {
 	if p.toolchainChecked {
 		return p.toolchainResult, p.toolchainError
@@ -464,9 +473,13 @@ func (p *Probe) resolveToolchain() (toolchain.Toolchain, error) {
 	// cutting it short used to surface as a bogus "no Visual Studio
 	// environment" message, so the budget stays generous and an overrun is
 	// reported as a timeout instead.
-	ctx, cancel := context.WithTimeout(p.ctx, 20*time.Second)
+	timeout, ok := p.ctx.Value(readinessToolchainTimeoutKey{}).(time.Duration)
+	if !ok {
+		timeout = 20 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(p.ctx, timeout)
 	defer cancel()
-	p.toolchainResult, p.toolchainError = toolchain.DetectConfigured(ctx, toolchain.Request{
+	request := toolchain.Request{
 		Mode:            p.cfg.Toolchain.Mode,
 		WSLDistribution: p.cfg.Toolchain.WSLDistribution,
 		C:               p.cfg.Toolchain.C,
@@ -476,7 +489,12 @@ func (p *Probe) resolveToolchain() (toolchain.Toolchain, error) {
 		Setup:           p.cfg.Toolchain.Setup,
 		MSVC:            p.cfg.Toolchain.MSVC,
 		CacheDir:        toolchain.CacheDir(p.cfg.Toolchain.CacheDir, p.cfg.Root()),
-	})
+	}
+	var metadataComplete bool
+	p.toolchainResult, metadataComplete, p.toolchainError = toolchain.DetectConfiguredWithMetadata(ctx, request)
+	if metadataComplete && p.toolchainError == nil && ctx.Err() == nil {
+		p.reusableRequest = &request
+	}
 	return p.toolchainResult, p.toolchainError
 }
 
@@ -664,20 +682,20 @@ func Assess(ctx context.Context, cfg config.Config) map[string]Status {
 
 // AssessAt reports target readiness with relative paths resolved against root.
 func AssessAt(ctx context.Context, cfg config.Config, root string) map[string]Status {
-	statuses, _, _ := AssessWithToolchainAt(ctx, cfg, root)
+	statuses, _, _, _ := AssessWithToolchainAt(ctx, cfg, root)
 	return statuses
 }
 
 // AssessWithToolchainAt reports target readiness and also returns the resolved
-// toolchain, or the error that prevented resolving it, so callers can reuse it.
-func AssessWithToolchainAt(ctx context.Context, cfg config.Config, root string) (map[string]Status, toolchain.Toolchain, error) {
+// toolchain, its detection error, and the exact request when the result can be reused.
+func AssessWithToolchainAt(ctx context.Context, cfg config.Config, root string) (statuses map[string]Status, selected toolchain.Toolchain, selectionErr error, reusableRequest *toolchain.Request) {
 	p := NewProbeAt(ctx, cfg, root)
 	_, ninjaErr := exec.LookPath("ninja")
 	a := &assessor{probe: p, cfg: cfg, ninjaErr: ninjaErr, results: map[string]Status{}, visiting: map[string]bool{}}
 	for name := range cfg.Targets {
 		a.visit(name)
 	}
-	return a.results, p.toolchainResult, p.toolchainError
+	return a.results, p.toolchainResult, p.toolchainError, p.reusableRequest
 }
 
 func fallback(value, replacement string) string {

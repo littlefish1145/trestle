@@ -1620,6 +1620,10 @@ func GenerateWithContext(ctx context.Context, path string) (BuildResult, error) 
 }
 
 func generateWithConfig(ctx context.Context, path string, cfg config.Config) (BuildResult, error) {
+	return generateWithToolchain(ctx, path, cfg, toolchain.Toolchain{})
+}
+
+func generateWithToolchain(ctx context.Context, path string, cfg config.Config, assessed toolchain.Toolchain) (BuildResult, error) {
 	ctx, release, err := buildResources(ctx, cfg, "generate")
 	if err != nil {
 		return BuildResult{}, err
@@ -1671,10 +1675,12 @@ func generateWithConfig(ctx context.Context, path string, cfg config.Config) (Bu
 	}
 	var tc toolchain.Toolchain
 	if hasNonShader {
-		var err error
-		tc, err = detectConfigured(ctx, cfg)
-		if err != nil {
-			return BuildResult{}, err
+		tc = assessed
+		if tc.CXX == "" {
+			tc, err = detectConfigured(ctx, cfg)
+			if err != nil {
+				return BuildResult{}, err
+			}
 		}
 		if err := checkPackageTarget(cfg, tc); err != nil {
 			return BuildResult{}, err
@@ -1937,16 +1943,24 @@ func buildTargetsWithOptions(ctx context.Context, path string, targets []string,
 	if err != nil {
 		return err
 	}
+	var assessed toolchain.Toolchain
 	if !force {
 		// Manifest generation resolves sources and package metadata for the whole
 		// project, even when Ninja will build only one requested goal.
-		if err := policy.CheckSelected(policy.AssessAt(ctx, cfg, filepath.Dir(path)), sortedTargetNames(cfg.Targets)); err != nil {
+		statuses, tc, _, reusableRequest := policy.AssessWithToolchainAt(ctx, cfg, filepath.Dir(path))
+		if err := policy.CheckSelected(statuses, sortedTargetNames(cfg.Targets)); err != nil {
 			return err
+		}
+		// CUDA can select a different host compiler during generation.
+		if runtime.GOOS == "linux" && cfg.Toolchain.Mode == "native" &&
+			cfg.Toolchain.CUDA == "" && cfg.Toolchain.CUDARoot == "" && reusableRequest != nil &&
+			*reusableRequest == toolchainRequest(cfg) {
+			assessed = tc
 		}
 	} else if progress != nil {
 		progress("Force build: target availability checks bypassed")
 	}
-	result, err := generateWithConfig(ctx, path, cfg)
+	result, err := generateWithToolchain(ctx, path, cfg, assessed)
 	if err != nil {
 		return err
 	}
