@@ -78,7 +78,7 @@ type Probe struct {
 	toolchainChecked bool
 	toolchainResult  toolchain.Toolchain
 	toolchainError   error
-	toolchainLive    bool
+	reusableRequest  *toolchain.Request
 }
 
 // NewProbe returns a probe for cfg rooted at the current directory.
@@ -479,7 +479,7 @@ func (p *Probe) resolveToolchain() (toolchain.Toolchain, error) {
 	}
 	ctx, cancel := context.WithTimeout(p.ctx, timeout)
 	defer cancel()
-	p.toolchainResult, p.toolchainError = toolchain.DetectConfigured(ctx, toolchain.Request{
+	request := toolchain.Request{
 		Mode:            p.cfg.Toolchain.Mode,
 		WSLDistribution: p.cfg.Toolchain.WSLDistribution,
 		C:               p.cfg.Toolchain.C,
@@ -489,9 +489,12 @@ func (p *Probe) resolveToolchain() (toolchain.Toolchain, error) {
 		Setup:           p.cfg.Toolchain.Setup,
 		MSVC:            p.cfg.Toolchain.MSVC,
 		CacheDir:        toolchain.CacheDir(p.cfg.Toolchain.CacheDir, p.cfg.Root()),
-	})
-	// Some detectors return fallback metadata with no error after cancellation.
-	p.toolchainLive = p.toolchainError == nil && ctx.Err() == nil
+	}
+	var metadataComplete bool
+	p.toolchainResult, metadataComplete, p.toolchainError = toolchain.DetectConfiguredWithMetadata(ctx, request)
+	if metadataComplete && p.toolchainError == nil && ctx.Err() == nil {
+		p.reusableRequest = &request
+	}
 	return p.toolchainResult, p.toolchainError
 }
 
@@ -684,15 +687,15 @@ func AssessAt(ctx context.Context, cfg config.Config, root string) map[string]St
 }
 
 // AssessWithToolchainAt reports target readiness and also returns the resolved
-// toolchain, its detection error, and whether the result can be reused.
-func AssessWithToolchainAt(ctx context.Context, cfg config.Config, root string) (statuses map[string]Status, selected toolchain.Toolchain, selectionErr error, reusable bool) {
+// toolchain, its detection error, and the exact request when the result can be reused.
+func AssessWithToolchainAt(ctx context.Context, cfg config.Config, root string) (statuses map[string]Status, selected toolchain.Toolchain, selectionErr error, reusableRequest *toolchain.Request) {
 	p := NewProbeAt(ctx, cfg, root)
 	_, ninjaErr := exec.LookPath("ninja")
 	a := &assessor{probe: p, cfg: cfg, ninjaErr: ninjaErr, results: map[string]Status{}, visiting: map[string]bool{}}
 	for name := range cfg.Targets {
 		a.visit(name)
 	}
-	return a.results, p.toolchainResult, p.toolchainError, p.toolchainLive
+	return a.results, p.toolchainResult, p.toolchainError, p.reusableRequest
 }
 
 func fallback(value, replacement string) string {

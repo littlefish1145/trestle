@@ -21,13 +21,15 @@ func NewDetector() Detector { return DetectorImpl{} }
 // Detect resolves the requested compiler spec, which may be "auto", a name, or
 // a path, into a concrete Toolchain with its target and archiver filled in.
 func (DetectorImpl) Detect(ctx context.Context, requested string) (Toolchain, error) {
-	return detect(ctx, requested, "")
+	result, err := detect(ctx, requested, "")
+	return result.Toolchain, err
 }
 
 // DetectWithSetup is Detect with an explicit Visual Studio environment script,
 // used when the caller already knows which MSVC tools to build against.
 func (DetectorImpl) DetectWithSetup(ctx context.Context, requested, setup string) (Toolchain, error) {
-	return detect(ctx, requested, setup)
+	result, err := detect(ctx, requested, setup)
+	return result.Toolchain, err
 }
 
 // EnvironmentForSetup returns the environment variables a Visual Studio setup
@@ -66,30 +68,37 @@ func targetUsesMSVCABI(target string) bool {
 }
 
 func compilerTarget(ctx context.Context, compiler string) string {
+	target, _ := probeCompilerTarget(ctx, compiler)
+	return target
+}
+
+func probeCompilerTarget(ctx context.Context, compiler string) (string, bool) {
 	compiler = strings.TrimSpace(compiler)
 	if compiler == "" || compiler == "auto" {
-		return ""
+		return "", false
 	}
 	path, err := exec.LookPath(compiler)
 	if err != nil {
-		return ""
+		return "", false
 	}
 	if output, err := exec.CommandContext(ctx, path, "-dumpmachine").CombinedOutput(); err == nil {
 		if target := strings.TrimSpace(decodeNativeOutput(output)); target != "" {
-			return strings.Fields(target)[0]
+			fields := strings.Fields(target)
+			return fields[0], len(fields) == 1
 		}
 	}
 	output, err := exec.CommandContext(ctx, path, "--version").CombinedOutput()
 	if err != nil {
-		return ""
+		return "", false
 	}
 	for _, line := range strings.Split(decodeNativeOutput(output), "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(strings.ToLower(line), "target:") {
-			return strings.TrimSpace(line[len("target:"):])
+			target := strings.TrimSpace(line[len("target:"):])
+			return target, len(strings.Fields(target)) == 1
 		}
 	}
-	return ""
+	return "", false
 }
 
 // ResolveMSVCSetup selects the ABI environment belonging to configured MSVC
@@ -205,10 +214,15 @@ func EnvironmentForVcpkg(ctx context.Context, setup string, toolPaths ...string)
 	return environment
 }
 
-func detect(ctx context.Context, requested, setup string) (Toolchain, error) {
+type detection struct {
+	Toolchain
+	metadataComplete bool
+}
+
+func detect(ctx context.Context, requested, setup string) (detection, error) {
 	requested = strings.TrimSpace(requested)
 	if requested == "" {
-		return Toolchain{}, fmt.Errorf("toolchain is not configured")
+		return detection{}, fmt.Errorf("toolchain is not configured")
 	}
 	if requested != "auto" {
 		return detectRequested(ctx, requested, setup)
@@ -218,14 +232,14 @@ func detect(ctx context.Context, requested, setup string) (Toolchain, error) {
 
 // detectRequested resolves an explicitly named compiler or path into a
 // Toolchain, configuring the MSVC ABI environment when the compiler needs it.
-func detectRequested(ctx context.Context, requested, setup string) (Toolchain, error) {
+func detectRequested(ctx context.Context, requested, setup string) (detection, error) {
 	path, err := exec.LookPath(requested)
 	if err != nil {
-		return Toolchain{}, fmt.Errorf("compiler %q was not found: %w", requested, err)
+		return detection{}, fmt.Errorf("compiler %q was not found: %w", requested, err)
 	}
 	kind := kindFromBase(filepath.Base(path), requested)
-	version := commandVersion(ctx, path)
-	target := compilerTarget(ctx, path)
+	version, versionOK := probeCommandVersion(ctx, path)
+	target, targetOK := probeCompilerTarget(ctx, path)
 	if target == "" {
 		target = runtime.GOARCH
 	}
@@ -233,16 +247,16 @@ func detectRequested(ctx context.Context, requested, setup string) (Toolchain, e
 	if kind == MSVC || targetUsesMSVCABI(target) {
 		configured, err := withMSVCEnvironment(ctx, candidate, setup)
 		if err != nil {
-			return Toolchain{}, err
+			return detection{}, err
 		}
 		candidate = configured
 	}
-	return candidate, nil
+	return detection{candidate, versionOK && targetOK}, nil
 }
 
 // detectAuto resolves the "auto" request by preferring an MSVC setup when one is
 // given, then collecting every compiler found on PATH and reporting the outcome.
-func detectAuto(ctx context.Context, setup string) (Toolchain, error) {
+func detectAuto(ctx context.Context, setup string) (detection, error) {
 	if setup != "" {
 		for _, preferred := range []string{"clang-cl", "cl"} {
 			if _, err := exec.LookPath(preferred); err == nil {
@@ -252,45 +266,49 @@ func detectAuto(ctx context.Context, setup string) (Toolchain, error) {
 	}
 	candidates, err := autoCandidates(ctx, setup)
 	if err != nil {
-		return Toolchain{}, err
+		return detection{}, err
 	}
 	if len(candidates) == 0 {
-		return Toolchain{}, fmt.Errorf("E_TOOLCHAIN_NOT_FOUND: no clang++, g++, or cl executable was found")
+		return detection{}, fmt.Errorf("E_TOOLCHAIN_NOT_FOUND: no clang++, g++, or cl executable was found")
 	}
 	if len(candidates) > 1 {
 		names := make([]string, 0, len(candidates))
 		for _, candidate := range candidates {
 			names = append(names, string(candidate.Kind))
 		}
-		return Toolchain{}, fmt.Errorf("E_TOOLCHAIN_AMBIGUOUS: explicit toolchain = auto found %s; set cxx in trestle.toml", strings.Join(names, ", "))
+		return detection{}, fmt.Errorf("E_TOOLCHAIN_AMBIGUOUS: explicit toolchain = auto found %s; set cxx in trestle.toml", strings.Join(names, ", "))
 	}
 	return candidates[0], nil
 }
 
 // autoCandidates probes PATH for clang++, g++, and cl, returning one candidate
 // per compiler found and configuring the MSVC ABI environment where required.
-func autoCandidates(ctx context.Context, setup string) ([]Toolchain, error) {
-	var candidates []Toolchain
+func autoCandidates(ctx context.Context, setup string) ([]detection, error) {
+	var candidates []detection
 	if path, err := exec.LookPath("clang++"); err == nil {
-		target := compilerTarget(ctx, path)
-		candidate := Toolchain{Kind: Clang, CC: clangCC(path), CXX: path, Archiver: findArchiver(Clang, path), Linker: path, Version: commandVersion(ctx, path), Target: target}
+		target, targetOK := probeCompilerTarget(ctx, path)
+		version, versionOK := probeCommandVersion(ctx, path)
+		candidate := Toolchain{Kind: Clang, CC: clangCC(path), CXX: path, Archiver: findArchiver(Clang, path), Linker: path, Version: version, Target: target}
 		if targetUsesMSVCABI(target) {
 			candidate, err = withMSVCEnvironment(ctx, candidate, setup)
 			if err != nil {
 				return nil, err
 			}
 		}
-		candidates = append(candidates, candidate)
+		candidates = append(candidates, detection{candidate, versionOK && targetOK})
 	}
 	if path, err := exec.LookPath("g++"); err == nil {
-		candidates = append(candidates, Toolchain{Kind: GCC, CC: gccCC(path), CXX: path, Archiver: findArchiver(GCC, path), Linker: path, Version: commandVersion(ctx, path), Target: runtime.GOARCH})
+		version, versionOK := probeCommandVersion(ctx, path)
+		// Auto GCC deliberately uses the host architecture as its target.
+		candidate := Toolchain{Kind: GCC, CC: gccCC(path), CXX: path, Archiver: findArchiver(GCC, path), Linker: path, Version: version, Target: runtime.GOARCH}
+		candidates = append(candidates, detection{candidate, versionOK})
 	}
 	if path, err := exec.LookPath("cl"); err == nil {
 		candidate, configureErr := withMSVCEnvironment(ctx, Toolchain{Kind: MSVC, CC: path, CXX: path, Archiver: findArchiver(MSVC, path), Linker: path, Version: commandVersion(ctx, path), Target: runtime.GOARCH}, setup)
 		if configureErr != nil {
 			return nil, configureErr
 		}
-		candidates = append(candidates, candidate)
+		candidates = append(candidates, detection{Toolchain: candidate})
 	}
 	return candidates, nil
 }
@@ -393,18 +411,24 @@ func isMSVCName(base, requested string) bool {
 }
 
 func commandVersion(ctx context.Context, path string) string {
+	version, _ := probeCommandVersion(ctx, path)
+	return version
+}
+
+func probeCommandVersion(ctx context.Context, path string) (string, bool) {
 	output, err := exec.CommandContext(ctx, path, "--version").CombinedOutput()
 	if err != nil {
 		output, err = exec.CommandContext(ctx, path).CombinedOutput()
 		if err != nil {
-			return "unknown"
+			return "unknown", false
 		}
 	}
 	lines := strings.Split(strings.TrimSpace(decodeNativeOutput(output)), "\n")
 	if len(lines) == 0 {
-		return "unknown"
+		return "unknown", false
 	}
-	return strings.TrimSpace(lines[0])
+	version := strings.TrimSpace(lines[0])
+	return version, version != ""
 }
 
 func compilerCC(kind Kind, cxx string) string {

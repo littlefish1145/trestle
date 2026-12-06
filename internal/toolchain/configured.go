@@ -22,32 +22,36 @@ type Request struct {
 	CacheDir        string
 }
 
-type setupDetector interface {
-	DetectWithSetup(context.Context, string, string) (Toolchain, error)
-}
-
 // DetectConfigured turns a Request into a concrete toolchain. Version ranges are
 // matched against the cached inventory first, then the existing detection path
 // runs with the resolved executables, so a committed configuration keeps working
 // on any machine that has a matching toolchain installed.
 func DetectConfigured(ctx context.Context, request Request) (Toolchain, error) {
+	tc, _, err := DetectConfiguredWithMetadata(ctx, request)
+	return tc, err
+}
+
+// DetectConfiguredWithMetadata also reports whether native compiler metadata
+// came from successful probes or an intentional default.
+func DetectConfiguredWithMetadata(ctx context.Context, request Request) (tc Toolchain, metadataComplete bool, err error) {
 	if request.Mode == "wsl" {
-		return DetectWSL(ctx, request.WSLDistribution, request.CXX)
+		tc, err := DetectWSL(ctx, request.WSLDistribution, request.CXX)
+		return tc, false, err
 	}
 	inventory := DiscoverInventory(ctx, request.CacheDir)
 	compiler, cCompiler, err := resolveConfiguredCompiler(inventory, request)
 	if err != nil {
-		return Toolchain{}, err
+		return Toolchain{}, false, err
 	}
 	setup, compiler, cCompiler, err := configuredMSVCSetup(ctx, inventory, request, compiler, cCompiler)
 	if err != nil {
-		return Toolchain{}, err
+		return Toolchain{}, false, err
 	}
-	detected, err := detectConfiguredToolchain(ctx, compiler, setup)
+	detected, err := detect(ctx, compiler, setup)
 	if err != nil {
-		return Toolchain{}, err
+		return Toolchain{}, false, err
 	}
-	return applyConfiguredOverrides(detected, request), nil
+	return applyConfiguredOverrides(detected.Toolchain, request), detected.metadataComplete, nil
 }
 
 // resolveConfiguredCompiler resolves the cxx and c specs against the inventory,
@@ -95,19 +99,6 @@ func configuredMSVCSetup(ctx context.Context, inventory Inventory, request Reque
 		setup = ResolveMSVCSetup(ctx, setup, request.Archiver, request.Linker, cCompiler, compiler)
 	}
 	return setup, compiler, cCompiler, nil
-}
-
-// detectConfiguredToolchain runs the standard detector, using the
-// setup-aware path when a Visual Studio setup script was resolved.
-func detectConfiguredToolchain(ctx context.Context, compiler, setup string) (Toolchain, error) {
-	detector := NewDetector()
-	if setup == "" {
-		return detector.Detect(ctx, compiler)
-	}
-	if withSetup, ok := detector.(setupDetector); ok {
-		return withSetup.DetectWithSetup(ctx, compiler, setup)
-	}
-	return detector.Detect(ctx, compiler)
 }
 
 // acceptsMSVC reports whether an msvc toolset pin may choose the compiler. The

@@ -1947,13 +1947,14 @@ func buildTargetsWithOptions(ctx context.Context, path string, targets []string,
 	if !force {
 		// Manifest generation resolves sources and package metadata for the whole
 		// project, even when Ninja will build only one requested goal.
-		statuses, tc, _, reusable := policy.AssessWithToolchainAt(ctx, cfg, filepath.Dir(path))
+		statuses, tc, _, reusableRequest := policy.AssessWithToolchainAt(ctx, cfg, filepath.Dir(path))
 		if err := policy.CheckSelected(statuses, sortedTargetNames(cfg.Targets)); err != nil {
 			return err
 		}
 		// CUDA can select a different host compiler during generation.
 		if runtime.GOOS == "linux" && cfg.Toolchain.Mode == "native" &&
-			cfg.Toolchain.CUDA == "" && cfg.Toolchain.CUDARoot == "" && reusable {
+			cfg.Toolchain.CUDA == "" && cfg.Toolchain.CUDARoot == "" && reusableRequest != nil &&
+			*reusableRequest == toolchainRequest(cfg) {
 			assessed = tc
 		}
 	} else if progress != nil {

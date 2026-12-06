@@ -29,12 +29,16 @@ func TestBuildToolchainReadinessReuse(t *testing.T) {
 
 	for _, tc := range []struct {
 		name   string
-		delay  bool
+		fault  string
 		force  bool
 		probes string
 	}{
 		{name: "healthy", probes: "--version\n-dumpmachine\n"},
-		{name: "readiness_timeout", delay: true, probes: "--version\n--version\n-dumpmachine\n"},
+		{name: "readiness_timeout", fault: "timeout", probes: "--version\n--version\n-dumpmachine\n"},
+		{name: "version_error", fault: "version_error", probes: "--version\n(no arguments)\n-dumpmachine\n--version\n-dumpmachine\n"},
+		{name: "blank_version", fault: "blank_version", probes: "--version\n-dumpmachine\n--version\n-dumpmachine\n"},
+		{name: "target_error", fault: "target_error", probes: "--version\n-dumpmachine\n--version\n--version\n-dumpmachine\n"},
+		{name: "target_fallback", fault: "target_fallback", probes: "--version\n-dumpmachine\n--version\n"},
 		{name: "force", force: true, probes: "--version\n-dumpmachine\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -46,29 +50,48 @@ func TestBuildToolchainReadinessReuse(t *testing.T) {
 			}
 			log := filepath.Join(root, "probes.log")
 			t.Setenv("TRESTLE_TEST_CXX_LOG", log)
-			t.Setenv("TRESTLE_TEST_CXX_DELAY", fmt.Sprint(tc.delay))
+			t.Setenv("TRESTLE_TEST_CXX_FAULT", tc.fault)
 			wrapper := filepath.Join(root, "readiness-probe-g++")
 			const version = "Trestle test GCC 42.7.1"
 			const triple = "x86_64-trestle-linux-gnu"
 			script := fmt.Sprintf(`#!/bin/sh
+fault=$TRESTLE_TEST_CXX_FAULT
+log=$TRESTLE_TEST_CXX_LOG
 case "$1" in
 --version)
-    printf '%%s\n' "$1" >> "$TRESTLE_TEST_CXX_LOG"
-    if [ "$TRESTLE_TEST_CXX_DELAY" = true ] && [ ! -f "$TRESTLE_TEST_CXX_LOG.delayed" ]; then
-        : > "$TRESTLE_TEST_CXX_LOG.delayed"
-        exec sleep 30
+    printf '%%s\n' "$1" >> "$log"
+    if [ ! -f "$log.failed" ]; then
+        case "$fault" in
+        timeout) : > "$log.failed"; exec sleep 30 ;;
+        version_error) : > "$log.failed"; exit 7 ;;
+        blank_version) : > "$log.failed"; printf ' \t\n'; exit 0 ;;
+        esac
+    fi
+    printf '%%s\n' '%s'
+    if [ "$fault" = target_fallback ]; then
+        printf 'Target: %%s\n' '%s'
+    fi
+    ;;
+-dumpmachine)
+    printf '%%s\n' "$1" >> "$log"
+    if [ "$fault" = target_fallback ]; then
+        exit 7
+    fi
+    if [ "$fault" = target_error ] && [ ! -f "$log.failed" ]; then
+        : > "$log.failed"
+        exit 7
     fi
     printf '%%s\n' '%s'
     ;;
--dumpmachine)
-    printf '%%s\n' "$1" >> "$TRESTLE_TEST_CXX_LOG"
-    printf '%%s\n' '%s'
+'')
+    printf '%%s\n' '(no arguments)' >> "$log"
+    exit 8
     ;;
 *)
     exec "$TRESTLE_TEST_REAL_CXX" "$@"
     ;;
 esac
-`, version, triple)
+`, version, triple, triple)
 			if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
 				t.Fatal(err)
 			}
